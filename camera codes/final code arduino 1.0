@@ -1,0 +1,288 @@
+
+#include <ESP32Servo.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+
+// ==========================================
+// 1. SERVO SETTINGS
+// ==========================================
+
+Servo sortingServo;
+
+const int SERVO_PIN = 20;
+
+const int CENTER_ANGLE = 90;
+const int BLUE_ANGLE = 30;
+const int PURPLE_ANGLE = 150;
+
+const unsigned long HOLD_TIME = 600;
+const unsigned long RETURN_TIME = 300;
+// ==========================================
+// 2. BLE SETTINGS
+// ==========================================
+
+#define SERVICE_UUID "12345678-1234-1234-1234-123456789abc"
+#define CHARACTERISTIC_UUID "12345678-1234-1234-1234-123456789abd"
+
+BLECharacteristic *pCharacteristic;
+
+volatile bool deviceConnected = false;
+
+QueueHandle_t sortQueue;
+
+// ==========================================
+// 3. SERVO STATES
+// ==========================================
+
+enum SortState {
+    IDLE,
+    SORTING,
+    RETURNING
+};
+
+SortState currentState = IDLE;
+
+unsigned long movementStart = 0;
+
+// ==========================================
+// 4. SEND FEEDBACK
+// ==========================================
+
+void sendResponse(const char* message) {
+
+    Serial.println(message);
+
+    if (deviceConnected) {
+        pCharacteristic->setValue(message);
+        pCharacteristic->notify();
+    }
+}
+
+// ==========================================
+// 5. BLE CONNECTION
+// ==========================================
+
+class ServerCallbacks : public BLEServerCallbacks {
+
+    void onConnect(BLEServer *pServer) {
+
+        deviceConnected = true;
+
+        Serial.println("BLE connected");
+    }
+
+    void onDisconnect(BLEServer *pServer) {
+
+        deviceConnected = false;
+
+        Serial.println("BLE disconnected");
+
+        BLEDevice::startAdvertising();
+    }
+};
+
+// ==========================================
+// 6. RECEIVE SORTING COMMANDS
+// ==========================================
+
+class CommandCallbacks : public BLECharacteristicCallbacks {
+
+    void onWrite(BLECharacteristic *characteristic) {
+
+        String command = characteristic->getValue().c_str();
+
+        command.trim();
+
+        int targetAngle;
+
+        if (command == "SORT_BLUE") {
+
+            targetAngle = BLUE_ANGLE;
+        }
+
+        else if (command == "SORT_PURPLE") {
+
+            targetAngle = PURPLE_ANGLE;
+        }
+
+        else if (command == "SORT_YELLOW") {
+
+            sendResponse("YELLOW DEFAULT PATH");
+
+            return;
+        }
+
+        else {
+
+            sendResponse("UNKNOWN COMMAND");
+
+            return;
+        }
+
+        if (xQueueSend(sortQueue, &targetAngle, 0) == pdTRUE) {
+
+            sendResponse("COMMAND RECEIVED");
+        }
+
+        else {
+
+            sendResponse("QUEUE FULL");
+        }
+    }
+};
+
+// ==========================================
+// 7. SETUP
+// ==========================================
+
+void setup() {
+
+    Serial.begin(115200);
+
+    // Initialize servo
+    sortingServo.setPeriodHertz(50);
+
+    sortingServo.attach(SERVO_PIN);
+
+    sortingServo.write(CENTER_ANGLE);
+
+    delay(1000);
+
+    // Create sorting command queue
+    sortQueue = xQueueCreate(10, sizeof(int));
+
+    if (sortQueue == NULL) {
+
+        Serial.println("Queue creation failed");
+
+        while (true) {
+            delay(1000);
+        }
+    }
+
+    // Initialize BLE
+    BLEDevice::init("PuckSorter");
+
+    BLEServer *pServer = BLEDevice::createServer();
+
+    pServer->setCallbacks(new ServerCallbacks());
+
+    BLEService *pService =
+        pServer->createService(SERVICE_UUID);
+
+    pCharacteristic = pService->createCharacteristic(
+        CHARACTERISTIC_UUID,
+        BLECharacteristic::PROPERTY_READ |
+        BLECharacteristic::PROPERTY_WRITE |
+        BLECharacteristic::PROPERTY_NOTIFY
+    );
+
+    pCharacteristic->addDescriptor(new BLE2902());
+
+    pCharacteristic->setCallbacks(
+        new CommandCallbacks()
+    );
+
+    pCharacteristic->setValue("READY");
+
+    pService->start();
+
+    BLEAdvertising *pAdvertising =
+        BLEDevice::getAdvertising();
+
+    pAdvertising->addServiceUUID(SERVICE_UUID);
+
+    pAdvertising->setScanResponse(true);
+
+    BLEDevice::startAdvertising();
+
+    Serial.println("PuckSorter BLE ready");
+    Serial.println("Servo centred at 90 degrees");
+}
+
+// ==========================================
+// 8. MAIN LOOP
+// ==========================================
+
+void loop() {
+
+    unsigned long currentTime = millis();
+
+    // Reset servo when BLE disconnects
+    if (!deviceConnected) {
+
+        xQueueReset(sortQueue);
+
+        if (currentState != IDLE) {
+
+            sortingServo.write(CENTER_ANGLE);
+
+            currentState = IDLE;
+        }
+
+        delay(5);
+
+        return;
+    }
+
+    // Wait for sorting command
+    if (currentState == IDLE) {
+
+        int targetAngle;
+
+        if (xQueueReceive(
+                sortQueue,
+                &targetAngle,
+                0
+            ) == pdTRUE) {
+
+            sortingServo.write(targetAngle);
+
+            movementStart = millis();
+
+            currentState = SORTING;
+
+            if (targetAngle == BLUE_ANGLE) {
+
+                sendResponse("SORTING BLUE");
+            }
+
+            else {
+
+                sendResponse("SORTING PURPLE");
+            }
+        }
+    }
+
+    // Hold sorting position
+    else if (currentState == SORTING) {
+
+        if (currentTime - movementStart >= HOLD_TIME) {
+
+            sortingServo.write(CENTER_ANGLE);
+
+            movementStart = millis();
+
+            currentState = RETURNING;
+
+            sendResponse("RETURNING TO CENTER");
+        }
+    }
+
+    // Wait at centre
+    else if (currentState == RETURNING) {
+
+        if (currentTime - movementStart >= RETURN_TIME) {
+
+            currentState = IDLE;
+
+            sendResponse("READY");
+        }
+    }
+
+    delay(5);
+}
